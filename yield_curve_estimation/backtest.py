@@ -17,9 +17,22 @@ def mae(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray:
     return np.nanmean(np.abs(np.asarray(actual) - np.asarray(forecast)), axis=0)
 
 
-def directional_accuracy(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray:
+def directional_accuracy(
+    actual: np.ndarray,
+    forecast: np.ndarray,
+    origin: np.ndarray | None = None,
+) -> np.ndarray:
     actual = np.asarray(actual)
     forecast = np.asarray(forecast)
+    if origin is not None:
+        origin = np.asarray(origin)
+        if origin.ndim == 1:
+            origin = np.broadcast_to(origin, actual.shape)
+        if origin.shape != actual.shape:
+            raise ValueError("origin must have the same shape as actual or one maturity row")
+        actual_direction = actual - origin > 0
+        forecast_direction = forecast - origin > 0
+        return np.mean(actual_direction == forecast_direction, axis=0)
     if len(actual) < 2:
         return np.full(actual.shape[1], np.nan)
     actual_direction = np.diff(actual, axis=0) > 0
@@ -27,8 +40,12 @@ def directional_accuracy(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray
     return np.mean(actual_direction == forecast_direction, axis=0)
 
 
-def confusion_rate(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray:
-    accuracy = directional_accuracy(actual, forecast)
+def confusion_rate(
+    actual: np.ndarray,
+    forecast: np.ndarray,
+    origin: np.ndarray | None = None,
+) -> np.ndarray:
+    accuracy = directional_accuracy(actual, forecast, origin=origin)
     return 1.0 - accuracy
 
 
@@ -36,6 +53,7 @@ def confusion_rate(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray:
 class BacktestResult:
     forecasts: dict[int, np.ndarray]
     actuals: dict[int, np.ndarray]
+    origins: dict[int, np.ndarray]
     dates: dict[int, pd.DatetimeIndex]
     metrics: pd.DataFrame
 
@@ -91,10 +109,12 @@ class BacktestRunner:
 
         forecasts = {horizon: [] for horizon in self.horizons}
         actuals = {horizon: [] for horizon in self.horizons}
+        origins_by_horizon = {horizon: [] for horizon in self.horizons}
         dates = {horizon: [] for horizon in self.horizons}
 
         for origin in origins:
             history = np.vstack([train, test[:origin]])
+            origin_yield = history[-1]
             model = self.model_factory()
             model.fit(history, maturities, **self.fit_kwargs)
             forecast_object = model.forecast(max_horizon, **self._forecast_call_kwargs(model))
@@ -103,19 +123,24 @@ class BacktestRunner:
             for horizon in self.horizons:
                 forecasts[horizon].append(forecast_matrix[horizon - 1])
                 actuals[horizon].append(test[origin + horizon - 1])
+                origins_by_horizon[horizon].append(origin_yield)
                 if test_dates is not None:
                     dates[horizon].append(test_dates[origin + horizon - 1])
 
         forecast_arrays = {horizon: np.asarray(values) for horizon, values in forecasts.items()}
         actual_arrays = {horizon: np.asarray(values) for horizon, values in actuals.items()}
+        origin_arrays = {
+            horizon: np.asarray(values) for horizon, values in origins_by_horizon.items()
+        }
         date_indexes = {
             horizon: pd.DatetimeIndex(values) if values else pd.DatetimeIndex([])
             for horizon, values in dates.items()
         }
-        metrics = _metrics_frame(actual_arrays, forecast_arrays)
+        metrics = _metrics_frame(actual_arrays, forecast_arrays, origin_arrays)
         return BacktestResult(
             forecasts=forecast_arrays,
             actuals=actual_arrays,
+            origins=origin_arrays,
             dates=date_indexes,
             metrics=metrics,
         )
@@ -140,6 +165,7 @@ def _forecast_to_matrix(forecast_object: object) -> np.ndarray:
 def _metrics_frame(
     actuals: dict[int, np.ndarray],
     forecasts: dict[int, np.ndarray],
+    origins: dict[int, np.ndarray] | None = None,
 ) -> pd.DataFrame:
     rows = []
     for horizon in sorted(actuals):
@@ -148,8 +174,22 @@ def _metrics_frame(
         for metric_name, values in (
             ("rmse", rmse(actual, forecast)),
             ("mae", mae(actual, forecast)),
-            ("directional_accuracy", directional_accuracy(actual, forecast)),
-            ("confusion_rate", confusion_rate(actual, forecast)),
+            (
+                "directional_accuracy",
+                directional_accuracy(
+                    actual,
+                    forecast,
+                    origin=None if origins is None else origins[horizon],
+                ),
+            ),
+            (
+                "confusion_rate",
+                confusion_rate(
+                    actual,
+                    forecast,
+                    origin=None if origins is None else origins[horizon],
+                ),
+            ),
         ):
             for maturity_index, value in enumerate(values):
                 rows.append(

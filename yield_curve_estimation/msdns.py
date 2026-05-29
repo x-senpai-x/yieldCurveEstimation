@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+import warnings
 
 import numpy as np
+from scipy.linalg import solve_discrete_lyapunov
 from scipy.optimize import dual_annealing, minimize
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
@@ -60,6 +62,7 @@ class MSDNSModel:
         self.maturities_months: np.ndarray | None = None
         self.params_: np.ndarray | None = None
         self.optimizer_result_: Any | None = None
+        self.stage_results_: dict[str, Any] = {}
         self.filter_result_: FilterResult | None = None
         self.n_params_: int | None = None
         self.aic_: float | None = None
@@ -74,6 +77,7 @@ class MSDNSModel:
         optimization_method: str = "multi_stage",
         max_iterations: int = 300,
         initial_params: np.ndarray | None = None,
+        raise_on_failure: bool = False,
     ) -> "MSDNSModel":
         """Estimate parameters by approximate maximum likelihood."""
 
@@ -99,6 +103,7 @@ class MSDNSModel:
                 seed=self.seed,
                 no_local_search=True,
             )
+            self.stage_results_["annealing"] = annealed
             local = minimize(
                 self.negative_log_likelihood,
                 annealed.x,
@@ -106,6 +111,7 @@ class MSDNSModel:
                 method="Nelder-Mead",
                 options={"maxiter": local_iter, "xatol": 1e-4, "fatol": 1e-4},
             )
+            self.stage_results_["nelder_mead"] = local
             result = minimize(
                 self.negative_log_likelihood,
                 local.x,
@@ -114,6 +120,7 @@ class MSDNSModel:
                 bounds=bounds,
                 options={"maxiter": final_iter},
             )
+            self.stage_results_["final"] = result
         elif optimization_method == "local":
             result = minimize(
                 self.negative_log_likelihood,
@@ -123,6 +130,7 @@ class MSDNSModel:
                 bounds=bounds,
                 options={"maxiter": max_iterations},
             )
+            self.stage_results_["local"] = result
         elif optimization_method == "none":
             result = SimpleNamespace(
                 x=np.asarray(start, dtype=float),
@@ -130,8 +138,15 @@ class MSDNSModel:
                 message="No optimization requested",
                 fun=np.nan,
             )
+            self.stage_results_["none"] = result
         else:
             raise ValueError("optimization_method must be 'multi_stage', 'local', or 'none'")
+
+        if not getattr(result, "success", False):
+            message = f"MSDNS optimizer did not converge: {getattr(result, 'message', 'unknown')}"
+            if raise_on_failure:
+                raise RuntimeError(message)
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
 
         self.params_ = np.asarray(result.x, dtype=float)
         self.optimizer_result_ = result
@@ -156,7 +171,9 @@ class MSDNSModel:
 
         transition = parts["transition"]
         regime_prob = _stationary_distribution(transition)
-        state_mean, state_cov = self._initial_state_distribution(y, parts)
+        initial_state_means, initial_state_covariances = self._initial_regime_state_distributions(parts)
+        state_mean = regime_prob @ initial_state_means
+        state_cov = _collapse_covariance(initial_state_means, initial_state_covariances, regime_prob)
 
         n_obs = y.shape[0]
         states = np.zeros((n_obs, 3))
@@ -169,8 +186,8 @@ class MSDNSModel:
             predicted_covariances = np.zeros((self.n_regimes, 3, 3))
             if t == 0:
                 predicted_probs = regime_prob.copy()
-                predicted_states[:] = state_mean
-                predicted_covariances[:] = state_cov
+                predicted_states[:] = initial_state_means
+                predicted_covariances[:] = initial_state_covariances
             else:
                 predicted_probs = regime_prob @ transition
                 for regime in range(self.n_regimes):
@@ -330,6 +347,8 @@ class MSDNSModel:
             "transition": parts["transition"].copy(),
             "expected_durations": 1.0 / (1.0 - np.diag(parts["transition"])),
             "average_regime_probabilities": self.filter_result_.regime_probabilities.mean(axis=0),
+            "optimizer_success": bool(getattr(self.optimizer_result_, "success", False)),
+            "optimizer_message": str(getattr(self.optimizer_result_, "message", "")),
         }
 
     def _initialize_parameters(self, yields: np.ndarray) -> np.ndarray:
@@ -350,7 +369,10 @@ class MSDNSModel:
             [mu + self.rng.normal(0.0, 0.02, size=3) for _ in range(self.n_regimes)]
         )
         all_a = np.stack(
-            [a + self.rng.normal(0.0, 0.01, size=(3, 3)) for _ in range(self.n_regimes)]
+            [
+                _stabilize_transition_matrix(a + self.rng.normal(0.0, 0.01, size=(3, 3)))
+                for _ in range(self.n_regimes)
+            ]
         )
         all_h = np.vstack([h_diag for _ in range(self.n_regimes)])
         all_q = np.vstack([q_diag for _ in range(self.n_regimes)])
@@ -379,7 +401,7 @@ class MSDNSModel:
         bounds: list[tuple[float, float]] = []
         bounds.extend([(0.005, 0.5)] * self.n_regimes)
         bounds.extend([(-25.0, 25.0)] * (self.n_regimes * 3))
-        bounds.extend([(-1.25, 1.25)] * (self.n_regimes * 9))
+        bounds.extend([(-0.999, 0.999)] * (self.n_regimes * 9))
         bounds.extend([(1e-7, 25.0)] * (self.n_regimes * 3))
         bounds.extend([(1e-7, 25.0)] * (self.n_regimes * n_maturities))
         bounds.extend([(-8.0, 8.0)] * (self.n_regimes * (self.n_regimes - 1)))
@@ -427,19 +449,35 @@ class MSDNSModel:
         if np.any(parts["lambda"] <= 0):
             return False
         for matrix in parts["a"]:
-            if np.max(np.abs(np.linalg.eigvals(matrix))) > 1.5:
+            if np.max(np.abs(np.linalg.eigvals(matrix))) >= 0.999:
                 return False
         return True
 
-    def _initial_state_distribution(
-        self, yields: np.ndarray, parts: dict[str, np.ndarray]
+    def _initial_regime_state_distributions(
+        self, parts: dict[str, np.ndarray]
     ) -> tuple[np.ndarray, np.ndarray]:
-        factors = fit_nelson_siegel_factors(yields, self.maturities_months, float(parts["lambda"].mean()))
-        mean = factors[0]
-        cov = np.cov(factors.T)
-        if cov.shape != (3, 3) or not np.all(np.isfinite(cov)):
-            cov = np.eye(3) * 0.1
-        return mean, _make_positive_definite(cov)
+        means = np.zeros((self.n_regimes, 3))
+        covariances = np.zeros((self.n_regimes, 3, 3))
+        identity = np.eye(3)
+
+        for regime in range(self.n_regimes):
+            a = parts["a"][regime]
+            h = parts["h"][regime]
+            try:
+                means[regime] = np.linalg.solve(identity - a, parts["mu"][regime])
+            except np.linalg.LinAlgError:
+                means[regime] = np.linalg.lstsq(identity - a, parts["mu"][regime], rcond=None)[0]
+
+            if np.max(np.abs(np.linalg.eigvals(a))) < 0.999:
+                try:
+                    covariances[regime] = solve_discrete_lyapunov(a, h)
+                except Exception:
+                    covariances[regime] = h
+            else:
+                covariances[regime] = h * 100.0
+            covariances[regime] = _make_positive_definite(covariances[regime])
+
+        return means, covariances
 
     def _require_params(self, params: np.ndarray | None) -> np.ndarray:
         if params is None:
@@ -470,6 +508,13 @@ def _estimate_var1(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mu, a
 
 
+def _stabilize_transition_matrix(matrix: np.ndarray, radius: float = 0.98) -> np.ndarray:
+    eigen_radius = float(np.max(np.abs(np.linalg.eigvals(matrix))))
+    if eigen_radius >= radius:
+        return matrix * (radius / eigen_radius)
+    return matrix
+
+
 def _stationary_distribution(transition: np.ndarray) -> np.ndarray:
     values, vectors = np.linalg.eig(transition.T)
     index = int(np.argmin(np.abs(values - 1.0)))
@@ -480,6 +525,19 @@ def _stationary_distribution(transition: np.ndarray) -> np.ndarray:
     if stationary.sum() == 0 or not np.all(np.isfinite(stationary)):
         return np.ones(transition.shape[0]) / transition.shape[0]
     return stationary / stationary.sum()
+
+
+def _collapse_covariance(
+    means: np.ndarray,
+    covariances: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    collapsed_mean = weights @ means
+    collapsed_covariance = np.zeros_like(covariances[0])
+    for index, weight in enumerate(weights):
+        diff = means[index] - collapsed_mean
+        collapsed_covariance += weight * (covariances[index] + np.outer(diff, diff))
+    return _make_positive_definite(_symmetrize(collapsed_covariance))
 
 
 def _symmetrize(matrix: np.ndarray) -> np.ndarray:

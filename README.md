@@ -31,6 +31,7 @@ information into state estimates.
   benchmark that does not require `statsmodels`.
 - `yield_curve_estimation/backtest.py` contains recursive backtesting metrics.
 - `docs/model.md` summarizes the paper model and implementation choices.
+- `docs/dataset.md` explains what the included dataset is suitable for.
 - `tests/` contains unit and smoke tests for the refactored package.
 - `yield-curve-rates-1990-2024.csv` is the local Treasury yield dataset used by
   the examples and tests.
@@ -103,6 +104,10 @@ The default maturity set excludes sparse columns such as `1 Mo`, `2 Mo`, `4 Mo`,
 `20 Yr`, and `30 Yr` so the default month-end dataset is chronological and
 complete from 1990 through 2024. Use `FULL_AVAILABLE_COLUMNS` when you want to
 include `20 Yr`; that will drop early rows with missing values.
+
+The included data is suitable for validating and improving the implementation,
+but it is not the exact paper dataset. See `docs/dataset.md` before interpreting
+results as a replication.
 
 ## References
 

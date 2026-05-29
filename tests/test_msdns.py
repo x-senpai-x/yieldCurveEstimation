@@ -36,6 +36,8 @@ class MSDNSTests(unittest.TestCase):
         summary = model.summary()
         np.testing.assert_allclose(summary["transition"].sum(axis=1), np.ones(2))
         self.assertEqual(summary["expected_durations"].shape, (2,))
+        self.assertTrue(summary["optimizer_success"])
+        self.assertEqual(summary["optimizer_message"], "No optimization requested")
 
     def test_forecast_shapes(self):
         yields, maturities = synthetic_yields()
@@ -48,6 +50,45 @@ class MSDNSTests(unittest.TestCase):
         self.assertEqual(forecast.percentiles.shape, (5, 4, len(maturities)))
         self.assertEqual(forecast.regime_probabilities.shape, (4, 2))
         self.assertEqual(forecast.raw_paths.shape, (4, len(maturities), 20))
+
+    def test_raise_on_optimizer_failure(self):
+        yields, maturities = synthetic_yields(periods=8)
+
+        with self.assertRaises(RuntimeError):
+            MSDNSModel(seed=7).fit(
+                yields,
+                maturities,
+                optimization_method="local",
+                max_iterations=0,
+                raise_on_failure=True,
+            )
+
+    def test_filter_initial_period_does_not_use_future_observations(self):
+        maturities = np.array([3.0, 12.0, 60.0])
+        first_row = np.array([1.0, 1.2, 1.5])
+        yields_a = np.vstack([first_row, [1.1, 1.3, 1.6], [1.2, 1.4, 1.7]])
+        yields_b = np.vstack([first_row, [5.0, 4.0, 3.0], [6.0, 5.0, 4.0]])
+
+        lambdas = np.array([0.06, 0.10])
+        mu = np.array([[0.1, -0.1, 0.05], [0.2, -0.2, 0.1]])
+        a = np.array([np.eye(3) * 0.70, np.eye(3) * 0.80])
+        h_diag = np.ones((2, 3)) * 0.02
+        q_diag = np.ones((2, 3)) * 0.05
+        logits = np.array([[1.0], [-1.0]])
+        params = np.concatenate(
+            [lambdas, mu.ravel(), a.ravel(), h_diag.ravel(), q_diag.ravel(), logits.ravel()]
+        )
+
+        model = MSDNSModel(seed=7)
+        model.maturities_months = maturities
+        result_a = model.filter(yields_a, params=params)
+        result_b = model.filter(yields_b, params=params)
+
+        np.testing.assert_allclose(result_a.states[0], result_b.states[0])
+        np.testing.assert_allclose(
+            result_a.regime_probabilities[0],
+            result_b.regime_probabilities[0],
+        )
 
 
 if __name__ == "__main__":

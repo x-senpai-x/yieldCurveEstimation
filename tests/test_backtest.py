@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from yield_curve_estimation import DynamicNelsonSiegelVAR, nelson_siegel_curve
-from yield_curve_estimation.backtest import BacktestRunner
+from yield_curve_estimation.backtest import BacktestRunner, directional_accuracy
 
 
 class BacktestTests(unittest.TestCase):
@@ -32,6 +32,16 @@ class BacktestTests(unittest.TestCase):
         self.assertFalse(result.metrics.empty)
         self.assertIn("rmse", set(result.metrics["metric"]))
         self.assertIn("directional_accuracy", set(result.metrics["metric"]))
+        self.assertEqual(result.origins[1].shape, (3, len(maturities)))
+
+    def test_directional_accuracy_uses_forecast_origin_for_h_step_changes(self):
+        origin = np.array([[1.0, 1.0], [2.0, 2.0]])
+        actual = np.array([[2.0, 0.5], [1.0, 3.0]])
+        forecast = np.array([[1.5, 0.75], [2.5, 2.5]])
+
+        accuracy = directional_accuracy(actual, forecast, origin=origin)
+
+        np.testing.assert_allclose(accuracy, np.array([0.5, 1.0]))
 
 
 if __name__ == "__main__":
