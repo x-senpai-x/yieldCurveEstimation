@@ -2,7 +2,12 @@ import unittest
 
 import numpy as np
 
-from yield_curve_estimation import MSDNSModel, nelson_siegel_curve
+from yield_curve_estimation import (
+    MSDNSModel,
+    fit_model_suite,
+    nelson_siegel_curve,
+    paper_model_specs,
+)
 
 
 def synthetic_yields(periods=30):
@@ -50,6 +55,61 @@ class MSDNSTests(unittest.TestCase):
         self.assertEqual(forecast.percentiles.shape, (5, 4, len(maturities)))
         self.assertEqual(forecast.regime_probabilities.shape, (4, 2))
         self.assertEqual(forecast.raw_paths.shape, (4, len(maturities), 20))
+
+    def test_mixture_forecast_shapes_and_component_counts(self):
+        yields, maturities = synthetic_yields()
+        model = MSDNSModel(seed=7).fit(yields, maturities, optimization_method="none")
+
+        forecast = model.forecast_mixture(4)
+
+        self.assertEqual(forecast.mean.shape, (4, len(maturities)))
+        self.assertEqual(forecast.covariance.shape, (4, len(maturities), len(maturities)))
+        self.assertEqual(forecast.std.shape, (4, len(maturities)))
+        self.assertEqual(forecast.regime_probabilities.shape, (4, 2))
+        np.testing.assert_array_equal(forecast.component_counts, np.array([2, 4, 8, 16]))
+        np.testing.assert_allclose(forecast.regime_probabilities.sum(axis=1), np.ones(4))
+        transition = model.summary()["transition"]
+        current_probs = model.filter_result_.regime_probabilities[-1]
+        for horizon, probabilities in enumerate(forecast.regime_probabilities, start=1):
+            expected = current_probs @ np.linalg.matrix_power(transition, horizon)
+            np.testing.assert_allclose(probabilities, expected)
+        for weights, means, covariances, count in zip(
+            forecast.component_weights,
+            forecast.component_means,
+            forecast.component_covariances,
+            forecast.component_counts,
+        ):
+            self.assertEqual(weights.shape, (count,))
+            self.assertEqual(means.shape, (count, len(maturities)))
+            self.assertEqual(covariances.shape, (count, len(maturities), len(maturities)))
+            np.testing.assert_allclose(weights.sum(), 1.0)
+
+        self.assertEqual(model.forecast_mixture(12).component_counts[-1], 4096)
+
+    def test_paper_model_specs_fit_without_optimization(self):
+        yields, maturities = synthetic_yields(periods=12)
+
+        suite = fit_model_suite(
+            yields,
+            maturities,
+            fit_kwargs={"optimization_method": "none"},
+            seed=7,
+        )
+
+        expected_names = {spec.name for spec in paper_model_specs()}
+        self.assertEqual(set(suite.models), expected_names)
+        self.assertEqual(set(suite.comparison["model"]), expected_names)
+        self.assertTrue((suite.comparison["n_params"] > 0).all())
+        self.assertTrue(suite.comparison["optimizer_success"].all())
+        expected_param_counts = {
+            "model_1_dns": 25,
+            "model_2_switch_lambda_full": 28,
+            "model_3_switch_lambda_diagonal": 19,
+            "model_4_switch_lambda_mu_full": 31,
+            "model_5_switch_lambda_mu_a_diagonal": 25,
+        }
+        for name, expected_count in expected_param_counts.items():
+            self.assertEqual(suite.models[name].n_params_, expected_count)
 
     def test_raise_on_optimizer_failure(self):
         yields, maturities = synthetic_yields(periods=8)

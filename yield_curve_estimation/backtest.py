@@ -7,6 +7,7 @@ from typing import Callable, Iterable
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t as student_t
 
 
 def rmse(actual: np.ndarray, forecast: np.ndarray) -> np.ndarray:
@@ -49,6 +50,54 @@ def confusion_rate(
     return 1.0 - accuracy
 
 
+def hln_diebold_mariano(
+    actual: np.ndarray,
+    forecast_a: np.ndarray,
+    forecast_b: np.ndarray,
+    *,
+    horizon: int,
+    maturity_labels: Iterable[str] | None = None,
+) -> pd.DataFrame:
+    """HLN-corrected Diebold-Mariano test for equal predictive accuracy.
+
+    The loss differential is squared error of model A minus squared error of
+    model B, so negative mean differences favor model A.
+    """
+
+    actual, forecast_a, forecast_b = _aligned_forecast_arrays(actual, forecast_a, forecast_b)
+    differential = (actual - forecast_a) ** 2 - (actual - forecast_b) ** 2
+    return _test_frame(differential, horizon=horizon, maturity_labels=maturity_labels, test="dm_hln")
+
+
+def clark_west(
+    actual: np.ndarray,
+    benchmark_forecast: np.ndarray,
+    larger_forecast: np.ndarray,
+    *,
+    horizon: int,
+    maturity_labels: Iterable[str] | None = None,
+) -> pd.DataFrame:
+    """Clark-West adjusted MSE test for nested forecast comparisons.
+
+    Positive adjusted mean differences favor the larger model.
+    """
+
+    actual, benchmark_forecast, larger_forecast = _aligned_forecast_arrays(
+        actual, benchmark_forecast, larger_forecast
+    )
+    benchmark_error = actual - benchmark_forecast
+    larger_error = actual - larger_forecast
+    adjustment = (benchmark_forecast - larger_forecast) ** 2
+    differential = benchmark_error**2 - (larger_error**2 - adjustment)
+    return _test_frame(
+        differential,
+        horizon=horizon,
+        maturity_labels=maturity_labels,
+        test="clark_west",
+        one_sided_positive=True,
+    )
+
+
 @dataclass(frozen=True)
 class BacktestResult:
     forecasts: dict[int, np.ndarray]
@@ -69,6 +118,7 @@ class BacktestRunner:
         n_simulations: int = 250,
         fit_kwargs: dict | None = None,
         forecast_kwargs: dict | None = None,
+        forecast_method: str = "forecast",
         step: int = 1,
     ) -> None:
         self.model_factory = model_factory
@@ -78,6 +128,7 @@ class BacktestRunner:
         self.n_simulations = int(n_simulations)
         self.fit_kwargs = fit_kwargs or {}
         self.forecast_kwargs = forecast_kwargs or {}
+        self.forecast_method = forecast_method
         self.step = int(step)
         if self.step <= 0:
             raise ValueError("step must be positive")
@@ -117,7 +168,8 @@ class BacktestRunner:
             origin_yield = history[-1]
             model = self.model_factory()
             model.fit(history, maturities, **self.fit_kwargs)
-            forecast_object = model.forecast(max_horizon, **self._forecast_call_kwargs(model))
+            forecast_callable = getattr(model, self.forecast_method)
+            forecast_object = forecast_callable(max_horizon, **self._forecast_call_kwargs(model))
             forecast_matrix = _forecast_to_matrix(forecast_object)
 
             for horizon in self.horizons:
@@ -147,7 +199,7 @@ class BacktestRunner:
 
     def _forecast_call_kwargs(self, model: object) -> dict:
         kwargs = dict(self.forecast_kwargs)
-        if model.__class__.__name__ == "MSDNSModel":
+        if model.__class__.__name__ == "MSDNSModel" and self.forecast_method == "forecast":
             kwargs.setdefault("n_simulations", self.n_simulations)
         return kwargs
 
@@ -201,3 +253,78 @@ def _metrics_frame(
                     }
                 )
     return pd.DataFrame(rows)
+
+
+def _aligned_forecast_arrays(*arrays: np.ndarray) -> tuple[np.ndarray, ...]:
+    result = []
+    for array in arrays:
+        values = np.asarray(array, dtype=float)
+        if values.ndim == 1:
+            values = values.reshape(-1, 1)
+        if values.ndim != 2:
+            raise ValueError("forecast comparison arrays must be one- or two-dimensional")
+        result.append(values)
+    shape = result[0].shape
+    if any(values.shape != shape for values in result):
+        raise ValueError("forecast comparison arrays must have matching shapes")
+    return tuple(result)
+
+
+def _test_frame(
+    differential: np.ndarray,
+    *,
+    horizon: int,
+    maturity_labels: Iterable[str] | None,
+    test: str,
+    one_sided_positive: bool = False,
+) -> pd.DataFrame:
+    if horizon <= 0:
+        raise ValueError("horizon must be positive")
+    n_obs, n_maturities = differential.shape
+    labels = list(maturity_labels) if maturity_labels is not None else list(range(n_maturities))
+    if len(labels) != n_maturities:
+        raise ValueError("maturity_labels length must match the number of columns")
+    rows = []
+    for index, label in enumerate(labels):
+        series = differential[:, index]
+        mean_difference = float(np.mean(series))
+        standard_error = _newey_west_standard_error(series, lag=horizon - 1)
+        if standard_error == 0 or not np.isfinite(standard_error):
+            statistic = np.nan
+            p_value = np.nan
+        else:
+            raw_statistic = mean_difference / standard_error
+            correction = np.sqrt(
+                max(n_obs + 1 - 2 * horizon + horizon * (horizon - 1) / n_obs, 0.0)
+                / n_obs
+            )
+            statistic = raw_statistic * correction if test == "dm_hln" else raw_statistic
+            if one_sided_positive:
+                p_value = float(1.0 - student_t.cdf(statistic, df=max(n_obs - 1, 1)))
+            else:
+                p_value = float(2.0 * (1.0 - student_t.cdf(abs(statistic), df=max(n_obs - 1, 1))))
+        rows.append(
+            {
+                "test": test,
+                "horizon": horizon,
+                "maturity": label,
+                "n_obs": n_obs,
+                "mean_difference": mean_difference,
+                "statistic": float(statistic) if np.isfinite(statistic) else np.nan,
+                "p_value": p_value,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _newey_west_standard_error(series: np.ndarray, lag: int) -> float:
+    values = np.asarray(series, dtype=float)
+    n_obs = len(values)
+    centered = values - values.mean()
+    gamma0 = float(centered @ centered / n_obs)
+    long_run_variance = gamma0
+    for step in range(1, min(lag, n_obs - 1) + 1):
+        gamma = float(centered[step:] @ centered[:-step] / n_obs)
+        weight = 1.0 - step / (lag + 1)
+        long_run_variance += 2.0 * weight * gamma
+    return float(np.sqrt(max(long_run_variance, 0.0) / n_obs))

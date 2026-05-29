@@ -12,8 +12,12 @@ The canonical model is the paper model:
 - State equation: `f_t = mu_{x_t} + A_{x_t} f_{t-1} + eta_{x_t,t}`
 - Hidden Markov regimes with a transition matrix.
 - Approximate Bayesian/Kalman filtering with Gaussian-mixture collapse.
-- Maximum-likelihood estimation and Monte Carlo forecasting under regime
-  uncertainty.
+- Maximum-likelihood estimation, analytic Gaussian-mixture forecasting, and
+  Monte Carlo forecasting under regime uncertainty.
+- Paper-style model variants 1-5 with AIC/BIC comparison helpers.
+- Forecast evaluation metrics covering RMSE, MAE, confusion rate,
+  Harvey-Leybourne-Newbold corrected Diebold-Mariano tests, and Clark-West
+  tests.
 
 The prior Savitzky-Golay smoothing experiment is intentionally not part of the
 final project. It was useful as an experiment, but it is not the paper model
@@ -45,6 +49,8 @@ from yield_curve_estimation import (
     MSDNSModel,
     load_yield_curve_csv,
     make_month_end_dataset,
+    fit_model_suite,
+    paper_model_specs,
 )
 
 df = load_yield_curve_csv("yield-curve-rates-1990-2024.csv")
@@ -59,7 +65,16 @@ model.fit(
 )
 
 summary = model.summary()
-forecast = model.forecast(horizon=12, n_simulations=1000)
+mixture_forecast = model.forecast_mixture(horizon=12)
+monte_carlo_forecast = model.forecast(horizon=12, n_simulations=1000)
+
+suite = fit_model_suite(
+    dataset.train_yields,
+    dataset.maturities_months,
+    specs=paper_model_specs(),
+    fit_kwargs={"optimization_method": "multi_stage", "max_iterations": 300},
+)
+print(suite.comparison)
 ```
 
 For fast smoke checks during development, use `optimization_method="none"` or a
@@ -89,6 +104,17 @@ print(result.metrics)
 
 The same runner can be used with `MSDNSModel`, but repeated recursive refits are
 computationally expensive. Use `max_origins` for a bounded evaluation run.
+For paper-style MSDNS forecasts without simulation noise, pass
+`forecast_method="forecast_mixture"` when constructing the runner.
+
+Pairwise paper comparison tests are available from `yield_curve_estimation`:
+
+```python
+from yield_curve_estimation import clark_west, hln_diebold_mariano
+
+dm_table = hln_diebold_mariano(actual, model_3_forecast, model_1_forecast, horizon=12)
+cw_table = clark_west(actual, model_1_forecast, model_4_forecast, horizon=12)
+```
 
 ## Verification
 

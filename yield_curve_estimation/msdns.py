@@ -13,6 +13,7 @@ from typing import Any
 import warnings
 
 import numpy as np
+import pandas as pd
 from scipy.linalg import solve_discrete_lyapunov
 from scipy.optimize import dual_annealing, minimize
 from scipy.special import logsumexp
@@ -40,8 +41,153 @@ class ForecastResult:
     regime_paths: np.ndarray
 
 
+@dataclass(frozen=True)
+class MixtureForecastResult:
+    mean: np.ndarray
+    covariance: np.ndarray
+    std: np.ndarray
+    regime_probabilities: np.ndarray
+    component_counts: np.ndarray
+    component_weights: tuple[np.ndarray, ...]
+    component_means: tuple[np.ndarray, ...]
+    component_covariances: tuple[np.ndarray, ...]
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Parameter restrictions for paper-style model variants."""
+
+    name: str
+    n_regimes: int = 2
+    switch_lambda: bool = True
+    switch_mu: bool = True
+    switch_a: bool = True
+    switch_h: bool = False
+    switch_q: bool = False
+    a_form: str = "full"
+    h_form: str = "diagonal"
+
+    def __post_init__(self) -> None:
+        if self.n_regimes < 1:
+            raise ValueError("n_regimes must be at least 1")
+        if self.a_form not in {"full", "diagonal"}:
+            raise ValueError("a_form must be 'full' or 'diagonal'")
+        if self.h_form not in {"full", "diagonal"}:
+            raise ValueError("h_form must be 'full' or 'diagonal'")
+
+
+def paper_model_specs() -> tuple[ModelSpec, ...]:
+    """Return the five nested specifications discussed in the paper."""
+
+    return (
+        ModelSpec(
+            name="model_1_dns",
+            n_regimes=1,
+            switch_lambda=False,
+            switch_mu=False,
+            switch_a=False,
+            switch_h=False,
+            switch_q=False,
+            a_form="full",
+            h_form="full",
+        ),
+        ModelSpec(
+            name="model_2_switch_lambda_full",
+            n_regimes=2,
+            switch_lambda=True,
+            switch_mu=False,
+            switch_a=False,
+            switch_h=False,
+            switch_q=False,
+            a_form="full",
+            h_form="full",
+        ),
+        ModelSpec(
+            name="model_3_switch_lambda_diagonal",
+            n_regimes=2,
+            switch_lambda=True,
+            switch_mu=False,
+            switch_a=False,
+            switch_h=False,
+            switch_q=False,
+            a_form="diagonal",
+            h_form="diagonal",
+        ),
+        ModelSpec(
+            name="model_4_switch_lambda_mu_full",
+            n_regimes=2,
+            switch_lambda=True,
+            switch_mu=True,
+            switch_a=False,
+            switch_h=False,
+            switch_q=False,
+            a_form="full",
+            h_form="full",
+        ),
+        ModelSpec(
+            name="model_5_switch_lambda_mu_a_diagonal",
+            n_regimes=2,
+            switch_lambda=True,
+            switch_mu=True,
+            switch_a=True,
+            switch_h=False,
+            switch_q=False,
+            a_form="diagonal",
+            h_form="diagonal",
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class ModelSuiteResult:
+    models: dict[str, "MSDNSModel"]
+    comparison: pd.DataFrame
+
+
+def fit_model_suite(
+    yields: np.ndarray,
+    maturities_months: np.ndarray,
+    *,
+    specs: tuple[ModelSpec, ...] | None = None,
+    fit_kwargs: dict[str, Any] | None = None,
+    seed: int | None = 42,
+) -> ModelSuiteResult:
+    """Fit the paper model suite and return AIC/BIC comparison metadata."""
+
+    specs = paper_model_specs() if specs is None else specs
+    fit_kwargs = {} if fit_kwargs is None else dict(fit_kwargs)
+    models: dict[str, MSDNSModel] = {}
+    rows = []
+    for spec in specs:
+        model = MSDNSModel(seed=seed, spec=spec)
+        model.fit(yields, maturities_months, **fit_kwargs)
+        summary = model.summary()
+        models[spec.name] = model
+        rows.append(
+            {
+                "model": spec.name,
+                "n_regimes": spec.n_regimes,
+                "a_form": spec.a_form,
+                "h_form": spec.h_form,
+                "switch_lambda": spec.switch_lambda,
+                "switch_mu": spec.switch_mu,
+                "switch_a": spec.switch_a,
+                "switch_h": spec.switch_h,
+                "switch_q": spec.switch_q,
+                "n_params": model.n_params_,
+                "log_likelihood": summary["log_likelihood"],
+                "aic": summary["aic"],
+                "bic": summary["bic"],
+                "optimizer_success": summary["optimizer_success"],
+                "optimizer_message": summary["optimizer_message"],
+            }
+        )
+    comparison = pd.DataFrame(rows).sort_values("aic").reset_index(drop=True)
+    return ModelSuiteResult(models=models, comparison=comparison)
+
+
 class MSDNSModel:
-    """Two-or-more-regime Dynamic Nelson-Siegel model with Markov switching."""
+    """Dynamic Nelson-Siegel model with optional Markov switching."""
 
     def __init__(
         self,
@@ -49,11 +195,28 @@ class MSDNSModel:
         *,
         seed: int | None = 42,
         covariance: str = "diagonal",
+        spec: ModelSpec | None = None,
     ) -> None:
-        if n_regimes < 2:
-            raise ValueError("n_regimes must be at least 2")
+        if spec is None:
+            spec = ModelSpec(
+                name="custom_all_switching",
+                n_regimes=n_regimes,
+                switch_lambda=n_regimes > 1,
+                switch_mu=n_regimes > 1,
+                switch_a=n_regimes > 1,
+                switch_h=n_regimes > 1,
+                switch_q=n_regimes > 1,
+                a_form="full",
+                h_form="diagonal",
+            )
+        n_regimes = spec.n_regimes
+        if n_regimes < 1:
+            raise ValueError("n_regimes must be at least 1")
         if covariance != "diagonal":
             raise ValueError("Only diagonal covariance is implemented in the refactor")
+        if spec.h_form == "full" and covariance != "diagonal":
+            raise ValueError("Only diagonal observation covariance is implemented")
+        self.spec = spec
         self.n_regimes = int(n_regimes)
         self.seed = seed
         self.covariance = covariance
@@ -321,6 +484,99 @@ class MSDNSModel:
             regime_paths=regime_paths,
         )
 
+    def forecast_mixture(
+        self,
+        horizon: int,
+        *,
+        include_observation_noise: bool = True,
+    ) -> MixtureForecastResult:
+        """Forecast exactly by enumerating the finite Gaussian regime mixture.
+
+        For two regimes and horizon 12, this keeps 4096 path components, matching
+        the paper's tractable mixture forecast.
+        """
+
+        if not self.is_fitted or self.params_ is None or self.filter_result_ is None:
+            raise ValueError("Model must be fitted before forecasting")
+        if horizon <= 0:
+            raise ValueError("horizon must be positive")
+
+        m = len(self.maturities_months)
+        parts = self._unpack_parameters(self.params_, m)
+        current_state_mean = self.filter_result_.states[-1]
+        current_state_cov = _make_positive_definite(self.filter_result_.covariances[-1])
+        current_probs = self.filter_result_.regime_probabilities[-1]
+
+        components = [(1.0, None, current_state_mean, current_state_cov)]
+        means = np.zeros((horizon, m))
+        covariances = np.zeros((horizon, m, m))
+        regime_probabilities = np.zeros((horizon, self.n_regimes))
+        component_counts = np.zeros(horizon, dtype=int)
+        component_weights = []
+        component_means = []
+        component_covariances = []
+
+        for step in range(horizon):
+            next_components = []
+            observation_weights = []
+            observation_means = []
+            observation_covariances = []
+
+            for weight, previous_regime, state_mean, state_cov in components:
+                if previous_regime is None:
+                    next_regime_probs = current_probs @ parts["transition"]
+                else:
+                    next_regime_probs = parts["transition"][previous_regime]
+                for regime in range(self.n_regimes):
+                    transition_weight = weight * next_regime_probs[regime]
+                    if transition_weight <= 0:
+                        continue
+                    next_state_mean = parts["mu"][regime] + parts["a"][regime] @ state_mean
+                    next_state_cov = (
+                        parts["a"][regime] @ state_cov @ parts["a"][regime].T
+                        + parts["h"][regime]
+                    )
+                    next_state_cov = _make_positive_definite(next_state_cov)
+                    loadings = nelson_siegel_loadings(
+                        self.maturities_months, parts["lambda"][regime]
+                    )
+                    obs_mean = loadings @ next_state_mean
+                    obs_cov = loadings @ next_state_cov @ loadings.T
+                    if include_observation_noise:
+                        obs_cov = obs_cov + parts["q"][regime]
+                    obs_cov = _make_positive_definite(obs_cov)
+
+                    next_components.append(
+                        (transition_weight, regime, next_state_mean, next_state_cov)
+                    )
+                    observation_weights.append(transition_weight)
+                    observation_means.append(obs_mean)
+                    observation_covariances.append(obs_cov)
+                    regime_probabilities[step, regime] += transition_weight
+
+            weights = np.asarray(observation_weights, dtype=float)
+            weights = weights / weights.sum()
+            obs_means = np.asarray(observation_means)
+            obs_covs = np.asarray(observation_covariances)
+            means[step] = weights @ obs_means
+            covariances[step] = _collapse_covariance(obs_means, obs_covs, weights)
+            component_counts[step] = len(next_components)
+            component_weights.append(weights.copy())
+            component_means.append(obs_means.copy())
+            component_covariances.append(obs_covs.copy())
+            components = next_components
+
+        return MixtureForecastResult(
+            mean=means,
+            covariance=covariances,
+            std=np.sqrt(np.maximum(np.diagonal(covariances, axis1=1, axis2=2), 0.0)),
+            regime_probabilities=regime_probabilities,
+            component_counts=component_counts,
+            component_weights=tuple(component_weights),
+            component_means=tuple(component_means),
+            component_covariances=tuple(component_covariances),
+        )
+
     def negative_log_likelihood(self, params: np.ndarray, yields: np.ndarray) -> float:
         try:
             if not self._parameters_are_admissible(params, yields.shape[1]):
@@ -345,7 +601,7 @@ class MSDNSModel:
             "h": parts["h"].copy(),
             "q": parts["q"].copy(),
             "transition": parts["transition"].copy(),
-            "expected_durations": 1.0 / (1.0 - np.diag(parts["transition"])),
+            "expected_durations": _expected_regime_durations(parts["transition"]),
             "average_regime_probabilities": self.filter_result_.regime_probabilities.mean(axis=0),
             "optimizer_success": bool(getattr(self.optimizer_result_, "success", False)),
             "optimizer_message": str(getattr(self.optimizer_result_, "message", "")),
@@ -353,32 +609,54 @@ class MSDNSModel:
 
     def _initialize_parameters(self, yields: np.ndarray) -> np.ndarray:
         m = yields.shape[1]
-        if self.n_regimes == 2:
-            lambdas = np.array([0.12, 0.05], dtype=float)
-        else:
-            lambdas = np.linspace(0.05, 0.15, self.n_regimes)
+        lambda_count = self._regime_count(self.spec.switch_lambda)
+        mu_count = self._regime_count(self.spec.switch_mu)
+        a_count = self._regime_count(self.spec.switch_a)
+        h_count = self._regime_count(self.spec.switch_h)
+        q_count = self._regime_count(self.spec.switch_q)
 
-        factors = fit_nelson_siegel_factors(yields, self.maturities_months, float(lambdas.mean()))
+        if self.n_regimes == 1:
+            lambdas_all = np.array([0.0609], dtype=float)
+        elif self.n_regimes == 2:
+            lambdas_all = np.array([0.12, 0.05], dtype=float)
+        else:
+            lambdas_all = np.linspace(0.05, 0.15, self.n_regimes)
+        lambdas = lambdas_all if self.spec.switch_lambda else np.array([float(lambdas_all.mean())])
+
+        factors = fit_nelson_siegel_factors(yields, self.maturities_months, float(lambdas_all.mean()))
         mu, a = _estimate_var1(factors)
         residuals = factors[1:] - (mu + factors[:-1] @ a.T)
-        h_diag = np.maximum(np.var(residuals, axis=0), 1e-3)
-        fitted_yields = nelson_siegel_loadings(self.maturities_months, float(lambdas.mean())) @ factors.T
+        h_cov_raw = np.cov(residuals.T)
+        if np.shape(h_cov_raw) != (3, 3) or not np.all(np.isfinite(h_cov_raw)):
+            h_cov_raw = np.diag(np.maximum(np.var(residuals, axis=0), 1e-3))
+        h_cov = _make_positive_definite(h_cov_raw)
+        h_diag = np.maximum(np.diag(h_cov), 1e-3)
+        fitted_yields = nelson_siegel_loadings(self.maturities_months, float(lambdas_all.mean())) @ factors.T
         q_diag = np.maximum(np.var(yields - fitted_yields.T, axis=0), 1e-4)
 
-        all_mu = np.vstack(
-            [mu + self.rng.normal(0.0, 0.02, size=3) for _ in range(self.n_regimes)]
+        mu_params = np.vstack(
+            [mu + self.rng.normal(0.0, 0.02, size=3) for _ in range(mu_count)]
         )
-        all_a = np.stack(
-            [
-                _stabilize_transition_matrix(a + self.rng.normal(0.0, 0.01, size=(3, 3)))
-                for _ in range(self.n_regimes)
-            ]
-        )
-        all_h = np.vstack([h_diag for _ in range(self.n_regimes)])
-        all_q = np.vstack([q_diag for _ in range(self.n_regimes)])
+        a_matrices = [
+            _stabilize_transition_matrix(a + self.rng.normal(0.0, 0.01, size=(3, 3)))
+            for _ in range(a_count)
+        ]
+        if self.spec.a_form == "diagonal":
+            a_params = np.vstack([np.diag(matrix) for matrix in a_matrices])
+        else:
+            a_params = np.asarray(a_matrices).reshape(a_count, 9)
 
-        logits = np.zeros((self.n_regimes, self.n_regimes - 1))
-        if self.n_regimes == 2:
+        if self.spec.h_form == "diagonal":
+            h_params = np.vstack([h_diag for _ in range(h_count)])
+        else:
+            cholesky = np.linalg.cholesky(h_cov)
+            h_params = np.vstack([_pack_cholesky(cholesky) for _ in range(h_count)])
+        q_params = np.vstack([q_diag for _ in range(q_count)])
+
+        logits = np.zeros((self.n_regimes, max(0, self.n_regimes - 1)))
+        if self.n_regimes == 1:
+            pass
+        elif self.n_regimes == 2:
             logits[0, 0] = 2.5
             logits[1, 0] = -2.5
         else:
@@ -389,58 +667,110 @@ class MSDNSModel:
         return np.concatenate(
             [
                 lambdas,
-                all_mu.ravel(),
-                all_a.ravel(),
-                all_h.ravel(),
-                all_q.ravel(),
+                mu_params.ravel(),
+                a_params.ravel(),
+                h_params.ravel(),
+                q_params.ravel(),
                 logits.ravel(),
             ]
         )
 
     def _parameter_bounds(self, n_maturities: int) -> list[tuple[float, float]]:
         bounds: list[tuple[float, float]] = []
-        bounds.extend([(0.005, 0.5)] * self.n_regimes)
-        bounds.extend([(-25.0, 25.0)] * (self.n_regimes * 3))
-        bounds.extend([(-0.999, 0.999)] * (self.n_regimes * 9))
-        bounds.extend([(1e-7, 25.0)] * (self.n_regimes * 3))
-        bounds.extend([(1e-7, 25.0)] * (self.n_regimes * n_maturities))
-        bounds.extend([(-8.0, 8.0)] * (self.n_regimes * (self.n_regimes - 1)))
+        bounds.extend([(0.005, 0.5)] * self._regime_count(self.spec.switch_lambda))
+        bounds.extend([(-25.0, 25.0)] * (self._regime_count(self.spec.switch_mu) * 3))
+        a_params_per_regime = 3 if self.spec.a_form == "diagonal" else 9
+        bounds.extend(
+            [(-0.999, 0.999)] * (self._regime_count(self.spec.switch_a) * a_params_per_regime)
+        )
+        h_count = self._regime_count(self.spec.switch_h)
+        if self.spec.h_form == "diagonal":
+            bounds.extend([(1e-7, 25.0)] * (h_count * 3))
+        else:
+            for _ in range(h_count):
+                bounds.extend(
+                    [
+                        (1e-7, 5.0),
+                        (-5.0, 5.0),
+                        (1e-7, 5.0),
+                        (-5.0, 5.0),
+                        (-5.0, 5.0),
+                        (1e-7, 5.0),
+                    ]
+                )
+        bounds.extend([(1e-7, 25.0)] * (self._regime_count(self.spec.switch_q) * n_maturities))
+        bounds.extend([(-8.0, 8.0)] * (self.n_regimes * max(0, self.n_regimes - 1)))
         return bounds
 
     def _unpack_parameters(self, params: np.ndarray, n_maturities: int) -> dict[str, np.ndarray]:
         params = np.asarray(params, dtype=float)
         idx = 0
-        lambdas = params[idx : idx + self.n_regimes]
-        idx += self.n_regimes
-        mu = params[idx : idx + self.n_regimes * 3].reshape(self.n_regimes, 3)
-        idx += self.n_regimes * 3
-        a = params[idx : idx + self.n_regimes * 9].reshape(self.n_regimes, 3, 3)
-        idx += self.n_regimes * 9
-        h_diag = params[idx : idx + self.n_regimes * 3].reshape(self.n_regimes, 3)
-        idx += self.n_regimes * 3
-        q_diag = params[idx : idx + self.n_regimes * n_maturities].reshape(
-            self.n_regimes, n_maturities
-        )
-        idx += self.n_regimes * n_maturities
-        logits = params[idx : idx + self.n_regimes * (self.n_regimes - 1)].reshape(
-            self.n_regimes, self.n_regimes - 1
+        lambda_count = self._regime_count(self.spec.switch_lambda)
+        lambdas_raw = params[idx : idx + lambda_count]
+        idx += lambda_count
+        lambdas = _expand_regime_parameter(lambdas_raw, self.n_regimes)
+
+        mu_count = self._regime_count(self.spec.switch_mu)
+        mu_raw = params[idx : idx + mu_count * 3].reshape(mu_count, 3)
+        idx += mu_count * 3
+        mu = _expand_regime_parameter(mu_raw, self.n_regimes)
+
+        a_count = self._regime_count(self.spec.switch_a)
+        if self.spec.a_form == "diagonal":
+            a_raw = params[idx : idx + a_count * 3].reshape(a_count, 3)
+            idx += a_count * 3
+            a = np.asarray([np.diag(diag) for diag in _expand_regime_parameter(a_raw, self.n_regimes)])
+        else:
+            a_raw = params[idx : idx + a_count * 9].reshape(a_count, 3, 3)
+            idx += a_count * 9
+            a = _expand_regime_parameter(a_raw, self.n_regimes)
+
+        h_count = self._regime_count(self.spec.switch_h)
+        if self.spec.h_form == "diagonal":
+            h_raw = params[idx : idx + h_count * 3].reshape(h_count, 3)
+            idx += h_count * 3
+            h = np.asarray(
+                [np.diag(np.maximum(diag, 1e-10)) for diag in _expand_regime_parameter(h_raw, self.n_regimes)]
+            )
+        else:
+            h_raw = params[idx : idx + h_count * 6].reshape(h_count, 6)
+            idx += h_count * 6
+            h = np.asarray(
+                [
+                    _cholesky_covariance(chol_params)
+                    for chol_params in _expand_regime_parameter(h_raw, self.n_regimes)
+                ]
+            )
+
+        q_count = self._regime_count(self.spec.switch_q)
+        q_diag_raw = params[idx : idx + q_count * n_maturities].reshape(q_count, n_maturities)
+        idx += q_count * n_maturities
+        q_diag = _expand_regime_parameter(q_diag_raw, self.n_regimes)
+        logits = params[idx : idx + self.n_regimes * max(0, self.n_regimes - 1)].reshape(
+            self.n_regimes, max(0, self.n_regimes - 1)
         )
 
         transition = np.zeros((self.n_regimes, self.n_regimes))
-        for row in range(self.n_regimes):
-            row_logits = np.concatenate([logits[row], np.array([0.0])])
-            row_logits -= row_logits.max()
-            exp_logits = np.exp(row_logits)
-            transition[row] = exp_logits / exp_logits.sum()
+        if self.n_regimes == 1:
+            transition[0, 0] = 1.0
+        else:
+            for row in range(self.n_regimes):
+                row_logits = np.concatenate([logits[row], np.array([0.0])])
+                row_logits -= row_logits.max()
+                exp_logits = np.exp(row_logits)
+                transition[row] = exp_logits / exp_logits.sum()
 
         return {
             "lambda": lambdas,
             "mu": mu,
             "a": a,
-            "h": np.asarray([np.diag(np.maximum(diag, 1e-10)) for diag in h_diag]),
+            "h": h,
             "q": np.asarray([np.diag(np.maximum(diag, 1e-10)) for diag in q_diag]),
             "transition": transition,
         }
+
+    def _regime_count(self, switches: bool) -> int:
+        return self.n_regimes if switches and self.n_regimes > 1 else 1
 
     def _parameters_are_admissible(self, params: np.ndarray, n_maturities: int) -> bool:
         if not np.all(np.isfinite(params)):
@@ -506,6 +836,50 @@ def _estimate_var1(factors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mu = coefficients[0]
     a = coefficients[1:].T
     return mu, a
+
+
+def _expand_regime_parameter(values: np.ndarray, n_regimes: int) -> np.ndarray:
+    values = np.asarray(values)
+    if len(values) == n_regimes:
+        return values
+    if len(values) != 1:
+        raise ValueError("Parameter can only be common or regime-specific")
+    return np.repeat(values, n_regimes, axis=0)
+
+
+def _pack_cholesky(cholesky: np.ndarray) -> np.ndarray:
+    return np.array(
+        [
+            cholesky[0, 0],
+            cholesky[1, 0],
+            cholesky[1, 1],
+            cholesky[2, 0],
+            cholesky[2, 1],
+            cholesky[2, 2],
+        ],
+        dtype=float,
+    )
+
+
+def _cholesky_covariance(params: np.ndarray) -> np.ndarray:
+    diagonal_floor = 1e-10
+    lower = np.array(
+        [
+            [max(params[0], diagonal_floor), 0.0, 0.0],
+            [params[1], max(params[2], diagonal_floor), 0.0],
+            [params[3], params[4], max(params[5], diagonal_floor)],
+        ],
+        dtype=float,
+    )
+    return _make_positive_definite(lower @ lower.T)
+
+
+def _expected_regime_durations(transition: np.ndarray) -> np.ndarray:
+    diagonal = np.diag(transition)
+    durations = np.full(len(diagonal), np.inf)
+    mask = diagonal < 1.0
+    durations[mask] = 1.0 / (1.0 - diagonal[mask])
+    return durations
 
 
 def _stabilize_transition_matrix(matrix: np.ndarray, radius: float = 0.98) -> np.ndarray:
